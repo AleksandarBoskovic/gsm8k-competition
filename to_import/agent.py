@@ -1,10 +1,21 @@
 """
 GSM8K Competition Agent — DeepSeek-R1-Distill for math reasoning.
+Uses CUDA if available, falls back to DirectML (AMD GPU on Windows), then CPU.
 """
 
 import re
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
+def _get_device():
+    if torch.cuda.is_available():
+        return "cuda", "auto"
+    try:
+        import torch_directml
+        return torch_directml.device(), None  # device_map unsupported with DML
+    except ImportError:
+        pass
+    return "cpu", "auto"
 
 
 _NUMBER_RE = re.compile(r"-?\d+(?:[.,]\d+)*")
@@ -55,6 +66,9 @@ Now solve the following problem. Think step by step and end with #### followed b
 
 class Agent:
     def __init__(self):
+        self.device, device_map = _get_device()
+        print(f"[Agent] Using device: {self.device}")
+
         self.tokenizer = AutoTokenizer.from_pretrained(
             MODEL_NAME, clean_up_tokenization_spaces=False
         )
@@ -62,21 +76,27 @@ class Agent:
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
-        self.model = AutoModelForCausalLM.from_pretrained(
-            MODEL_NAME,
-            torch_dtype=torch.bfloat16,
-            device_map="auto",
-        )
+        if device_map is not None:
+            self.model = AutoModelForCausalLM.from_pretrained(
+                MODEL_NAME,
+                torch_dtype=torch.bfloat16,
+                device_map=device_map,
+            )
+        else:
+            self.model = AutoModelForCausalLM.from_pretrained(
+                MODEL_NAME,
+                torch_dtype=torch.float32,  # DML doesn't support bfloat16
+            ).to(self.device)
         self.model.eval()
 
-        # CUDA warm-up
+        # Warm-up
+        dummy = self.tokenizer("warm-up", return_tensors="pt").to(self.device)
+        with torch.no_grad():
+            self.model.generate(
+                **dummy, max_new_tokens=1,
+                pad_token_id=self.tokenizer.eos_token_id
+            )
         if torch.cuda.is_available():
-            dummy = self.tokenizer("warm-up", return_tensors="pt").to(self.model.device)
-            with torch.no_grad():
-                self.model.generate(
-                    **dummy, max_new_tokens=1,
-                    pad_token_id=self.tokenizer.eos_token_id
-                )
             torch.cuda.synchronize()
 
     def answer(self, questions: list[str]) -> tuple[list[float], list[str]]:
@@ -96,7 +116,7 @@ class Agent:
             return_tensors="pt",
             padding=True,
             truncation=True,
-        ).to(self.model.device)
+        ).to(self.device)
 
         prompt_len = inputs["input_ids"].shape[1]
 
